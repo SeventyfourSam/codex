@@ -4,7 +4,6 @@ use super::CHANNEL_CAPACITY;
 use super::TransportEvent;
 use super::websocket::run_websocket_connection;
 use crate::WebSocketCompression;
-use codex_core::config::Config;
 use futures::StreamExt;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -17,20 +16,12 @@ use tracing::warn;
 use uuid::Uuid;
 
 /// Connect to Sparkle without starting another app-server or blocking startup.
-/// The merged Codex configuration is read once when this app-server starts.
 pub fn start_sparkle_connection(
-    config: &Config,
+    port: Option<u16>,
     runtime_kind: &'static str,
     transport_events: mpsc::Sender<TransportEvent>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
-    let port = config
-        .config_layer_stack
-        .effective_config()
-        .get("web_server_port")
-        .and_then(|value| value.as_integer())
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|port| *port != 0);
     tokio::spawn(async move {
         let Some(port) = port else {
             return;

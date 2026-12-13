@@ -44,7 +44,7 @@ impl OpenAiModelsManager {
         &self,
         mode: CatalogLoadMode,
         http_client_factory: &HttpClientFactory,
-    ) -> Option<CoreResult<()>> {
+    ) -> Option<CoreResult<Resolution>> {
         if !self.refresh_policy.enabled
             || !matches!(
                 mode,
@@ -105,20 +105,20 @@ impl OpenAiModelsManager {
         purpose: CustomRefreshPurpose,
         http_client_factory: &HttpClientFactory,
         mode: CatalogLoadMode,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Resolution> {
         let mut state = self.refresh_policy.state.lock().await;
         let cached = self.try_load_cache(mode).await;
         let identity = self.endpoint_client.identity().unwrap_or_default();
         let first_startup = state.initialized.insert(identity.clone());
         if purpose == CustomRefreshPurpose::Automatic && !first_startup {
-            return Ok(());
+            return Ok(cached.unwrap_or(Resolution::Snapshot));
         }
         let interval = if purpose == CustomRefreshPurpose::Manual {
             Duration::from_secs(60 * 60)
         } else {
             CUSTOM_CACHE_TTL
         };
-        let fetched_at = if cached {
+        let fetched_at = if cached.is_some() {
             Some(self.remote_models.read().await.entry.fetched_at)
         } else {
             None
@@ -132,8 +132,10 @@ impl OpenAiModelsManager {
                 .await
         } else {
             // Another terminal may have just populated the shared cache.
-            self.try_load_cache(mode).await;
-            Ok(())
+            Ok(self
+                .try_load_cache(mode)
+                .await
+                .unwrap_or(Resolution::Snapshot))
         }
     }
 }

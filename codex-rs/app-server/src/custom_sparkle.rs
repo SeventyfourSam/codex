@@ -1,27 +1,22 @@
 //! Add a second, ordinary app-server protocol connection to an embedded server.
 
 use crate::connection_cleanup::ConnectionCleanupTasks;
+use crate::message_processor::ConnectionSessionState;
 use crate::message_processor::MessageProcessor;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::transport::AppServerTransport;
-use crate::transport::ConnectionState;
 use crate::transport::OutboundConnectionState;
 use crate::transport::TransportEvent;
 use crate::transport::route_outgoing_envelope;
 use codex_app_server_protocol::JSONRPCMessage;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tracing::warn;
 
 pub(crate) enum OutboundControl {
     Opened {
@@ -89,7 +84,7 @@ pub(crate) async fn run_outbound_router(
 pub(crate) async fn handle_event(
     event: TransportEvent,
     processor: &Arc<MessageProcessor>,
-    connections: &mut HashMap<ConnectionId, ConnectionState>,
+    connections: &mut HashMap<ConnectionId, Arc<ConnectionSessionState>>,
     outbound: &mpsc::Sender<OutboundControl>,
     cleanup: &mut ConnectionCleanupTasks,
 ) {
@@ -103,21 +98,10 @@ pub(crate) async fn handle_event(
             disconnect_sender,
         } => {
             let connection_id = external_id(connection_id);
-            let initialized = Arc::new(AtomicBool::new(false));
-            let experimental = Arc::new(AtomicBool::new(false));
-            let opted_out = Arc::new(RwLock::new(HashSet::new()));
-            let state = ConnectionState::new(
-                origin,
-                auth,
-                Arc::clone(&initialized),
-                Arc::clone(&experimental),
-                Arc::clone(&opted_out),
-            );
+            let session = Arc::new(ConnectionSessionState::with_auth(origin, auth));
             let output = OutboundConnectionState::new(
                 writer,
-                initialized,
-                experimental,
-                opted_out,
+                Arc::clone(&session.routing),
                 disconnect_sender.clone(),
             );
             if outbound
@@ -133,20 +117,18 @@ pub(crate) async fn handle_event(
                 }
                 return;
             }
-            connections.insert(connection_id, state);
+            connections.insert(connection_id, session);
         }
         TransportEvent::ConnectionClosed { connection_id } => {
             let connection_id = external_id(connection_id);
-            let Some(state) = connections.remove(&connection_id) else {
+            let Some(session) = connections.remove(&connection_id) else {
                 return;
             };
-            state.session.rpc_gate.close().await;
+            session.rpc_gate.close().await;
             let _ = outbound.send(OutboundControl::Closed(connection_id)).await;
             let processor = Arc::clone(processor);
             cleanup.spawn(async move {
-                processor
-                    .connection_closed(connection_id, &state.session)
-                    .await;
+                processor.connection_closed(connection_id, &session).await;
             });
         }
         TransportEvent::IncomingMessage {
@@ -154,46 +136,22 @@ pub(crate) async fn handle_event(
             message,
         } => {
             let connection_id = external_id(connection_id);
-            let Some(state) = connections.get_mut(&connection_id) else {
+            let Some(session) = connections.get(&connection_id) else {
                 return;
             };
-            if state.session.rpc_gate.is_closed() {
+            if session.rpc_gate.is_closed() {
                 return;
             }
             match message {
                 JSONRPCMessage::Request(request) => {
-                    let was_initialized = state.session.initialized();
                     let transport = AppServerTransport::WebSocket {
                         bind_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
                     };
-                    processor
-                        .process_request(
-                            connection_id,
-                            request,
-                            &transport,
-                            Arc::clone(&state.session),
-                        )
-                        .await;
-                    if let Ok(mut opted_out) = state.outbound_opted_out_notification_methods.write()
+                    if let Some(activation) = processor
+                        .process_request(connection_id, request, &transport, Arc::clone(session))
+                        .await
                     {
-                        *opted_out = state.session.opted_out_notification_methods();
-                    } else {
-                        warn!("failed to update Sparkle notification preferences");
-                    }
-                    state
-                        .outbound_experimental_api_enabled
-                        .store(state.session.experimental_api_enabled(), Ordering::Release);
-                    if !was_initialized && state.session.initialized() {
-                        processor
-                            .send_initialize_notifications_to_connection(connection_id)
-                            .await;
-                        processor
-                            .connection_initialized(
-                                connection_id,
-                                state.session.request_attestation(),
-                            )
-                            .await;
-                        state.outbound_initialized.store(true, Ordering::Release);
+                        processor.finish_json_initialize(activation, None).await;
                     }
                 }
                 JSONRPCMessage::Response(response) => {
@@ -212,18 +170,16 @@ pub(crate) async fn handle_event(
 
 pub(crate) async fn close_connections(
     processor: &Arc<MessageProcessor>,
-    connections: &mut HashMap<ConnectionId, ConnectionState>,
+    connections: &mut HashMap<ConnectionId, Arc<ConnectionSessionState>>,
     outbound: &mpsc::Sender<OutboundControl>,
     cleanup: &mut ConnectionCleanupTasks,
 ) {
-    for (connection_id, state) in connections.drain() {
-        state.session.rpc_gate.close().await;
+    for (connection_id, session) in connections.drain() {
+        session.rpc_gate.close().await;
         let _ = outbound.send(OutboundControl::Closed(connection_id)).await;
         let processor = Arc::clone(processor);
         cleanup.spawn(async move {
-            processor
-                .connection_closed(connection_id, &state.session)
-                .await;
+            processor.connection_closed(connection_id, &session).await;
         });
     }
     cleanup.drain().await;
