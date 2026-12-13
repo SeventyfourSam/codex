@@ -115,6 +115,7 @@ mod config_manager;
 mod config_manager_service;
 mod connection_cleanup;
 mod connection_rpc_gate;
+mod custom_sparkle;
 mod daemon_thread_recovery;
 mod dynamic_tools;
 mod effective_plugin_change;
@@ -956,8 +957,8 @@ pub async fn run_main_with_transport_options(
         }
     }
     transport_accept_handles.push(remote_control_accept_handle);
-    transport_accept_handles.push(codex_app_server_transport::start_sparkle_connection(
-        sparkle_port(&config),
+    transport_accept_handles.push(custom_sparkle::start(
+        &config,
         if managed_daemon {
             "shared"
         } else {
@@ -1264,7 +1265,7 @@ pub async fn run_main_with_transport_options(
                                             .await
                                         {
                                             processor
-                                                .finish_json_initialize(activation, Some(remote_control_status.clone()))
+                                                .finish_json_initialize(activation, remote_control_status.clone())
                                                 .await;
                                         }
                                     }
@@ -1559,13 +1560,3 @@ fn analytics_rpc_transport(transport: &AppServerTransport) -> AppServerRpcTransp
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
-
-fn sparkle_port(config: &Config) -> Option<u16> {
-    config
-        .config_layer_stack
-        .effective_config()
-        .get("web_server_port")
-        .and_then(|value| value.as_integer())
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|port| *port != 0)
-}

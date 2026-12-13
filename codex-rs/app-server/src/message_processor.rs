@@ -886,14 +886,14 @@ impl MessageProcessor {
     pub(crate) async fn finish_json_initialize(
         &self,
         activation: ConnectionActivation,
-        status: Option<RemoteControlStatusChangedNotification>,
+        status: impl Into<Option<RemoteControlStatusChangedNotification>>,
     ) {
         // Queue startup messages for the joining client before it can receive broadcasts.
         let target = &[activation.id];
         self.startup_warnings
             .send_config_to_connections(&self.outgoing, target)
             .await;
-        if let Some(status) = status {
+        if let Some(status) = status.into() {
             self.outgoing
                 .send_server_notification_to_connections(
                     target,

@@ -159,7 +159,12 @@ pub(super) async fn run(
     // Private connector data lives on the matching input item. Retain upstream's
     // frame log protection on every batch that could carry that item.
     let wire_request = |text| WsRequestText { text, private };
-    let prepared = tokio::task::spawn_blocking(move || prepare(text, TARGET_BYTES, MAX_BYTES))
+    let maximum = ws_stream
+        .max_message_bytes
+        .unwrap_or(MAX_BYTES)
+        .min(MAX_BYTES);
+    let target = TARGET_BYTES.min(maximum);
+    let prepared = tokio::task::spawn_blocking(move || prepare(text, target, maximum))
         .await
         .map_err(|error| invalid(format!("failed to prepare WebSocket payload: {error}")))??;
     let (mut fields, mut batches) = match prepared {
@@ -190,7 +195,7 @@ pub(super) async fn run(
             ));
         }
         let text = encode(&fields, &input)?;
-        if text.len() > MAX_BYTES {
+        if text.len() > maximum {
             return Err(invalid("WebSocket replay batch exceeds its byte budget"));
         }
         let (tx_batch, mut rx_batch) = mpsc::channel(32);
@@ -252,7 +257,7 @@ pub(super) async fn run(
         fields.remove("generate");
     }
     let final_text = encode(&fields, &final_input)?;
-    if final_text.len() > MAX_BYTES {
+    if final_text.len() > maximum {
         return Err(invalid(
             "Final WebSocket replay batch exceeds its byte budget",
         ));
@@ -270,3 +275,7 @@ pub(super) async fn run(
     )
     .await
 }
+
+#[cfg(test)]
+#[path = "responses_websocket_custom_payload_tests.rs"]
+mod tests;

@@ -82,6 +82,7 @@ mod compact_remote;
 mod compact_resume_fork;
 mod context_annotations;
 mod current_time_reminder;
+mod custom_transport;
 mod cyber_access_program;
 mod cyber_exec_policy;
 mod daybreak_access;

@@ -217,8 +217,7 @@ async fn json_registration_filters_targets_before_joining_broadcasts(
         .thread_processor
         .block_connection_registration()
         .await;
-    let mut finish =
-        std::pin::pin!(processor.finish_json_initialize(activation, Some(status.clone())));
+    let mut finish = std::pin::pin!(processor.finish_json_initialize(activation, status.clone()));
     let targeted = tokio::select! {
         _ = &mut finish => panic!("registration should still be blocked"),
         result = timeout(Duration::from_secs(/*secs*/ 30), outgoing.recv()) => result?.expect("startup status"),

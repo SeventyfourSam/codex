@@ -11,12 +11,31 @@ use crate::transport::OutboundConnectionState;
 use crate::transport::TransportEvent;
 use crate::transport::route_outgoing_envelope;
 use codex_app_server_protocol::JSONRPCMessage;
+use codex_core::config::Config;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) fn start(
+    config: &Config,
+    runtime_kind: &'static str,
+    events: mpsc::Sender<TransportEvent>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    let port = config
+        .config_layer_stack
+        .effective_config()
+        .get("web_server_port")
+        .and_then(|value| value.as_integer())
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|port| *port != 0);
+    codex_app_server_transport::start_sparkle_connection(port, runtime_kind, events, shutdown)
+}
 
 pub(crate) enum OutboundControl {
     Opened {
@@ -81,106 +100,131 @@ pub(crate) async fn run_outbound_router(
     }
 }
 
-pub(crate) async fn handle_event(
-    event: TransportEvent,
-    processor: &Arc<MessageProcessor>,
-    connections: &mut HashMap<ConnectionId, Arc<ConnectionSessionState>>,
-    outbound: &mpsc::Sender<OutboundControl>,
-    cleanup: &mut ConnectionCleanupTasks,
-) {
-    match event {
-        TransportEvent::DaemonShutdown => {}
-        TransportEvent::ConnectionOpened {
-            connection_id,
-            origin,
-            auth,
-            writer,
-            disconnect_sender,
-        } => {
-            let connection_id = external_id(connection_id);
-            let session = Arc::new(ConnectionSessionState::with_auth(origin, auth));
-            let output = OutboundConnectionState::new(
-                writer,
-                Arc::clone(&session.routing),
-                disconnect_sender.clone(),
-            );
-            if outbound
-                .send(OutboundControl::Opened {
-                    connection_id,
-                    state: output,
-                })
-                .await
-                .is_err()
-            {
-                if let Some(disconnect) = disconnect_sender {
-                    disconnect.cancel();
-                }
-                return;
-            }
-            connections.insert(connection_id, session);
+pub(crate) struct EmbeddedConnections {
+    sessions: HashMap<ConnectionId, Arc<ConnectionSessionState>>,
+    outbound: mpsc::Sender<OutboundControl>,
+    cleanup: ConnectionCleanupTasks,
+}
+
+impl EmbeddedConnections {
+    pub(crate) fn new(outbound: mpsc::Sender<OutboundControl>) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            outbound,
+            cleanup: ConnectionCleanupTasks::new(),
         }
-        TransportEvent::ConnectionClosed { connection_id } => {
-            let connection_id = external_id(connection_id);
-            let Some(session) = connections.remove(&connection_id) else {
-                return;
-            };
+    }
+
+    pub(crate) async fn reap_next(&mut self) {
+        self.cleanup.reap_next().await;
+    }
+
+    pub(crate) async fn handle_event(
+        &mut self,
+        event: TransportEvent,
+        processor: &Arc<MessageProcessor>,
+    ) {
+        match event {
+            TransportEvent::DaemonShutdown => {}
+            TransportEvent::ConnectionOpened {
+                connection_id,
+                origin,
+                auth,
+                writer,
+                disconnect_sender,
+            } => {
+                let connection_id = external_id(connection_id);
+                let session = Arc::new(ConnectionSessionState::with_auth(origin, auth));
+                let output = OutboundConnectionState::new(
+                    writer,
+                    Arc::clone(&session.routing),
+                    disconnect_sender.clone(),
+                );
+                if self
+                    .outbound
+                    .send(OutboundControl::Opened {
+                        connection_id,
+                        state: output,
+                    })
+                    .await
+                    .is_err()
+                {
+                    if let Some(disconnect) = disconnect_sender {
+                        disconnect.cancel();
+                    }
+                    return;
+                }
+                self.sessions.insert(connection_id, session);
+            }
+            TransportEvent::ConnectionClosed { connection_id } => {
+                let connection_id = external_id(connection_id);
+                let Some(session) = self.sessions.remove(&connection_id) else {
+                    return;
+                };
+                session.rpc_gate.close().await;
+                let _ = self
+                    .outbound
+                    .send(OutboundControl::Closed(connection_id))
+                    .await;
+                let processor = Arc::clone(processor);
+                self.cleanup.spawn(async move {
+                    processor.connection_closed(connection_id, &session).await;
+                });
+            }
+            TransportEvent::IncomingMessage {
+                connection_id,
+                message,
+            } => {
+                let connection_id = external_id(connection_id);
+                let Some(session) = self.sessions.get(&connection_id) else {
+                    return;
+                };
+                if session.rpc_gate.is_closed() {
+                    return;
+                }
+                match message {
+                    JSONRPCMessage::Request(request) => {
+                        let transport = AppServerTransport::WebSocket {
+                            bind_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                        };
+                        if let Some(activation) = processor
+                            .process_request(
+                                connection_id,
+                                request,
+                                &transport,
+                                Arc::clone(session),
+                            )
+                            .await
+                        {
+                            processor.finish_json_initialize(activation, None).await;
+                        }
+                    }
+                    JSONRPCMessage::Response(response) => {
+                        processor.process_response(connection_id, response).await;
+                    }
+                    JSONRPCMessage::Notification(notification) => {
+                        processor.process_notification(notification).await;
+                    }
+                    JSONRPCMessage::Error(error) => {
+                        processor.process_error(connection_id, error).await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn close(&mut self, processor: &Arc<MessageProcessor>) {
+        for (connection_id, session) in self.sessions.drain() {
             session.rpc_gate.close().await;
-            let _ = outbound.send(OutboundControl::Closed(connection_id)).await;
+            let _ = self
+                .outbound
+                .send(OutboundControl::Closed(connection_id))
+                .await;
             let processor = Arc::clone(processor);
-            cleanup.spawn(async move {
+            self.cleanup.spawn(async move {
                 processor.connection_closed(connection_id, &session).await;
             });
         }
-        TransportEvent::IncomingMessage {
-            connection_id,
-            message,
-        } => {
-            let connection_id = external_id(connection_id);
-            let Some(session) = connections.get(&connection_id) else {
-                return;
-            };
-            if session.rpc_gate.is_closed() {
-                return;
-            }
-            match message {
-                JSONRPCMessage::Request(request) => {
-                    let transport = AppServerTransport::WebSocket {
-                        bind_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    };
-                    if let Some(activation) = processor
-                        .process_request(connection_id, request, &transport, Arc::clone(session))
-                        .await
-                    {
-                        processor.finish_json_initialize(activation, None).await;
-                    }
-                }
-                JSONRPCMessage::Response(response) => {
-                    processor.process_response(connection_id, response).await;
-                }
-                JSONRPCMessage::Notification(notification) => {
-                    processor.process_notification(notification).await;
-                }
-                JSONRPCMessage::Error(error) => {
-                    processor.process_error(connection_id, error).await;
-                }
-            }
-        }
+        self.cleanup.drain().await;
     }
-}
-
-pub(crate) async fn close_connections(
-    processor: &Arc<MessageProcessor>,
-    connections: &mut HashMap<ConnectionId, Arc<ConnectionSessionState>>,
-    outbound: &mpsc::Sender<OutboundControl>,
-    cleanup: &mut ConnectionCleanupTasks,
-) {
-    for (connection_id, session) in connections.drain() {
-        session.rpc_gate.close().await;
-        let _ = outbound.send(OutboundControl::Closed(connection_id)).await;
-        let processor = Arc::clone(processor);
-        cleanup.spawn(async move {
-            processor.connection_closed(connection_id, &session).await;
-        });
-    }
-    cleanup.drain().await;
 }

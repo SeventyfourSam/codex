@@ -51,6 +51,7 @@ use std::time::Duration;
 
 use crate::analytics_utils::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
+use crate::custom_sparkle;
 use crate::error_code::OVERLOADED_ERROR_CODE;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
@@ -105,8 +106,6 @@ use tracing::warn;
 
 #[path = "in_process_bootstrap.rs"]
 mod bootstrap;
-#[path = "custom_sparkle.rs"]
-mod custom_sparkle;
 
 const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -592,8 +591,8 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
         let sparkle_outgoing_tx = outgoing_tx.clone();
         let (sparkle_events_tx, mut sparkle_events_rx) = mpsc::channel(channel_capacity);
         let sparkle_shutdown = tokio_util::sync::CancellationToken::new();
-        let sparkle_handle = codex_app_server_transport::start_sparkle_connection(
-            crate::sparkle_port(args.config.as_ref()),
+        let sparkle_handle = custom_sparkle::start(
+            args.config.as_ref(),
             "embedded",
             sparkle_events_tx,
             sparkle_shutdown.clone(),
@@ -670,8 +669,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             }));
             thread_manager.get_or_init(|| processor.thread_manager());
             let mut thread_created_rx = processor.thread_created_receiver();
-            let mut sparkle_connections = HashMap::new();
-            let mut sparkle_cleanup = crate::connection_cleanup::ConnectionCleanupTasks::new();
+            let mut sparkle = custom_sparkle::EmbeddedConnections::new(processor_sparkle_control);
             let mut listen_for_threads = true;
 
             loop {
@@ -703,15 +701,9 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                         crate::startup_warnings::send_warning(&processor_outgoing, message).await;
                     }
                     Some(event) = sparkle_events_rx.recv() => {
-                        custom_sparkle::handle_event(
-                            event,
-                            &processor,
-                            &mut sparkle_connections,
-                            &processor_sparkle_control,
-                            &mut sparkle_cleanup,
-                        ).await;
+                        sparkle.handle_event(event, &processor).await;
                     }
-                    _ = sparkle_cleanup.reap_next() => {}
+                    _ = sparkle.reap_next() => {}
                     created = thread_created_rx.recv(), if listen_for_threads => {
                         match created {
                             Ok(thread_id) => {
@@ -735,13 +727,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                 }
             }
 
-            custom_sparkle::close_connections(
-                &processor,
-                &mut sparkle_connections,
-                &processor_sparkle_control,
-                &mut sparkle_cleanup,
-            )
-            .await;
+            sparkle.close(&processor).await;
             processor.clear_runtime_references();
             processor.cancel_active_login().await;
             processor

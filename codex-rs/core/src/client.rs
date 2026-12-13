@@ -2169,11 +2169,7 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
-        if !custom_transport::ALLOW_HTTP_INFERENCE {
-            return Err(CodexErr::UnsupportedOperation(
-                custom_transport::HTTP_DISABLED_MESSAGE.to_owned(),
-            ));
-        }
+        custom_transport::ensure_http_inference_allowed()?;
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()

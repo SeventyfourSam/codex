@@ -7,8 +7,10 @@ use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
+#[cfg(test)]
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::CustomModelRefreshPurpose;
+#[cfg(test)]
 use codex_app_server_protocol::ModelListParams;
 use codex_app_server_protocol::ModelListResponse;
 use codex_app_server_protocol::RequestId;
@@ -34,7 +36,7 @@ pub(super) async fn startup_list(
     }
     // Bind the list to the ID from this bootstrap, even if the default changes mid-request.
     let explicit = launch_provider.is_some();
-    if (mode != ThreadParamsMode::Embedded || explicit)
+    if crate::custom_models::discover_startup_provider(mode, explicit)
         && let Some(provider) =
             startup_catalog_provider(&handle, server_version, launch_provider).await
     {
@@ -148,26 +150,23 @@ async fn list(
     model_provider: Option<String>,
     purpose: CustomModelRefreshPurpose,
 ) -> Result<Vec<ModelPreset>, TypedRequestError> {
-    let request = ClientRequest::ModelList {
+    let response: ModelListResponse = match crate::custom_models::list_request(
+        &request_handle,
         request_id,
-        params: ModelListParams {
-            cursor: None,
-            limit: None,
-            include_hidden: Some(true),
-            model_provider,
-        },
+        model_provider,
+        purpose,
+    )
+    .await
+    {
+        Ok(response) => response,
+        // Older Cloud servers do not expose model discovery. Preserve their startup behavior.
+        Err(TypedRequestError::Server { source, .. })
+            if mode == ThreadParamsMode::Cloud && source.code == -32601 =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
     };
-    let response: ModelListResponse =
-        match crate::custom_models::request_models(&request_handle, request, purpose).await {
-            Ok(response) => response,
-            // Older Cloud servers do not expose model discovery. Preserve their startup behavior.
-            Err(TypedRequestError::Server { source, .. })
-                if mode == ThreadParamsMode::Cloud && source.code == -32601 =>
-            {
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(error),
-        };
     Ok(response
         .data
         .into_iter()
