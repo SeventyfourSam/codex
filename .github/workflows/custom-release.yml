@@ -1,122 +1,85 @@
 name: Custom release
-run-name: Custom release - ${{ inputs.retry_run_id && format('resume run {0}', inputs.retry_run_id) || inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || 'check upstream' }}
+run-name: Custom release - ${{ inputs.release_tag || (inputs.check_upstream && 'check upstream') || format('build {0}', github.ref_name) }}
 
-# Push vX.Y.Z-custom or vX.Y.Z-custom.N to build and publish a release.
 on:
-  # Every six hours: 05:17, 11:17, 17:17, and 23:17 in Asia/Singapore.
-  schedule:
-    - cron: "17 3-21/6 * * *"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing tag to rebuild; leave empty to check official stable updates"
+        description: "Existing custom tag to build and publish. Leave both inputs empty to build the selected commit as an artifact."
         required: false
         type: string
-      retry_run_id:
-        description: "Internal: resume a run after hosted-runner allocation failed"
+      check_upstream:
+        description: "Check for an official stable upgrade and publish if needed"
         required: false
-        type: string
-      retry_attempt:
-        description: "Internal: original run attempt, used to ignore stale retry requests"
-        required: false
-        type: string
-  push:
-    tags:
-      - "v*-custom"
-      - "v*-custom.*"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  # A tag's short dispatch run must not hold the actual build's concurrency slot.
-  group: custom-release-${{ inputs.retry_run_id && format('retry-{0}', inputs.retry_run_id) || (github.event_name == 'push' && format('dispatch-{0}', github.ref_name)) || inputs.release_tag || 'sync' }}
+  group: custom-release-${{ inputs.release_tag || (inputs.check_upstream && 'sync') || github.sha }}
   cancel-in-progress: false
 
 jobs:
-  dispatch:
-    if: github.repository == 'SeventyfourSam/codex' && github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Start release on custom to share caches between tags
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-custom(\.(0|[1-9][0-9]*))?$ ]]; then
-            echo 'Invalid custom release tag' >&2
-            exit 1
-          fi
-          # SSH pushes emit tag events. The upstream sync already builds its tag.
-          tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
-            --jq '.object | [.type, .sha] | @tsv')
-          read -r tag_type tag_sha <<< "$tag_object"
-          if [[ "$tag_type" == tag ]]; then
-            tag_message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.message')
-            if [[ "$tag_message" == "Merge official "*"; retain custom revision "* ]]; then
-              echo "Upstream sync builds $RELEASE_TAG in its own run; skipping duplicate dispatch." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          fi
-          gh workflow run custom-release.yml --repo "$GITHUB_REPOSITORY" \
-            --ref custom --field "release_tag=$RELEASE_TAG"
-          echo "Dispatched $RELEASE_TAG to custom; follow the workflow_dispatch run for build results." >> "$GITHUB_STEP_SUMMARY"
-
   prepare:
-    if: github.repository == 'SeventyfourSam/codex' && github.ref == 'refs/heads/custom' && github.event_name != 'push' && inputs.retry_run_id == ''
+    if: github.repository == 'SeventyfourSam/codex' && github.ref == 'refs/heads/custom'
     runs-on: ubuntu-24.04
     # Cold upgrades also compile upstream compatibility tests; unchanged releases skip them.
     timeout-minutes: 120
     permissions:
       contents: read
     outputs:
-      release_tag: ${{ steps.tag.outputs.release_tag || steps.sync.outputs.release_tag }}
-      release_sha: ${{ steps.commit.outputs.release_sha }}
+      package_tag: ${{ steps.commit.outputs.package_tag }}
+      package_sha: ${{ steps.commit.outputs.package_sha }}
+      release_tag: ${{ inputs.release_tag || steps.sync.outputs.release_tag }}
     steps:
+      - name: Validate dispatch options
+        if: inputs.check_upstream && inputs.release_tag != ''
+        run: |
+          echo '::error::Choose either a release tag or an upstream check.'
+          exit 1
+
       - name: Verify upstream push credential
-        if: inputs.release_tag == ''
+        if: inputs.check_upstream
         env:
           CUSTOM_UPSTREAM_SSH_KEY: ${{ secrets.CUSTOM_UPSTREAM_SSH_KEY }}
         run: |
           if [[ -z "$CUSTOM_UPSTREAM_SSH_KEY" ]]; then
-            echo '::error::Configure CUSTOM_UPSTREAM_SSH_KEY and a write-enabled repository deploy key before automatic upgrades.'
+            echo '::error::Configure CUSTOM_UPSTREAM_SSH_KEY and a write-enabled repository deploy key before running upstream upgrades.'
             exit 1
           fi
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: custom
+          ref: ${{ (inputs.check_upstream || inputs.release_tag != '') && 'custom' || github.sha }}
           fetch-depth: 0
-          # Only automatic upgrades need write access, including workflow files.
-          ssh-key: ${{ inputs.release_tag == '' && secrets.CUSTOM_UPSTREAM_SSH_KEY || '' }}
+          # Upstream upgrades can update workflow files on custom.
+          ssh-key: ${{ inputs.check_upstream && secrets.CUSTOM_UPSTREAM_SSH_KEY || '' }}
+          persist-credentials: ${{ inputs.check_upstream }}
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
 
       - name: Install schema generation tools
-        if: inputs.release_tag == ''
+        if: inputs.check_upstream
         uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
         with:
           tool: just,cargo-nextest
 
       - name: Install Python SDK generation tools
-        if: inputs.release_tag == ''
+        if: inputs.check_upstream
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
 
       - name: Install Linux CLI and compatibility check dependencies
-        if: inputs.release_tag == ''
+        if: inputs.check_upstream
         run: |
           sudo apt-get update
           sudo apt-get install -y libcap-dev libasound2-dev
 
       - name: Cache protocol generator dependencies and builds
-        if: inputs.release_tag == ''
+        if: inputs.check_upstream
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
@@ -127,21 +90,9 @@ jobs:
           restore-keys: |
             custom-schema-v1-${{ runner.os }}-
 
-      - name: Select explicitly requested tag
-        id: tag
-        if: github.ref_type == 'tag' || inputs.release_tag != ''
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-custom(\.(0|[1-9][0-9]*))?$ ]]; then
-            echo 'Invalid custom release tag' >&2
-            exit 1
-          fi
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-
       - name: Merge latest stable and preserve custom revision
         id: sync
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.tag.outputs.release_tag == ''
+        if: inputs.check_upstream
         env:
           GH_TOKEN: ${{ github.token }}
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -151,16 +102,37 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           python .github/scripts/sync_custom_release.py
 
-      - name: Pin the release commit
+      - name: Pin the package version and commit
         id: commit
         env:
-          RELEASE_TAG: ${{ steps.tag.outputs.release_tag || steps.sync.outputs.release_tag }}
+          RELEASE_TAG: ${{ inputs.release_tag || steps.sync.outputs.release_tag }}
+          BUILD_ONLY: ${{ !inputs.check_upstream && inputs.release_tag == '' }}
         run: |
           set -euo pipefail
-          if [[ -z "$RELEASE_TAG" ]]; then exit 0; fi
-          release_sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
-          git merge-base --is-ancestor "$release_sha" HEAD
-          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+          if [[ "$BUILD_ONLY" == true ]]; then
+            version=$(python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          manifest = tomllib.loads(Path("codex-rs/Cargo.toml").read_text(encoding="utf-8"))
+          print(manifest["workspace"]["package"]["version"])
+          PY
+            )
+            package_tag="v${version}-custom"
+            package_sha=$(git rev-parse HEAD)
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-custom(\.(0|[1-9][0-9]*))?$ ]]; then
+              echo 'Invalid custom release tag' >&2
+              exit 1
+            fi
+            package_tag="$RELEASE_TAG"
+            package_sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+            git merge-base --is-ancestor "$package_sha" HEAD
+          else
+            exit 0
+          fi
+          echo "package_tag=$package_tag" >> "$GITHUB_OUTPUT"
+          echo "package_sha=$package_sha" >> "$GITHUB_OUTPUT"
 
       - name: Report merge conflicts
         if: failure()
@@ -180,7 +152,7 @@ jobs:
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.release_tag != ''
+    if: needs.prepare.outputs.package_tag != ''
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -208,12 +180,12 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
       TARGET: ${{ matrix.target }}
       ARCHIVE_FORMAT: ${{ matrix.archive }}
-      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.package_tag }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.prepare.outputs.release_sha }}
+          ref: ${{ needs.prepare.outputs.package_sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -269,7 +241,7 @@ jobs:
           path: codex-rs/target
           # Key build settings independently of scheduling and validation steps.
           # Bump v2 when changing build behavior not covered by Cargo fingerprints.
-          key: custom-compiled-v2-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.version.outputs.toolchain }}-${{ env.CARGO_PROFILE_RELEASE_DEBUG }}-${{ env.CARGO_PROFILE_RELEASE_STRIP }}-${{ hashFiles('codex-rs/.cargo/config.toml') }}-${{ hashFiles('codex-rs/Cargo.lock') }}-${{ needs.prepare.outputs.release_sha }}
+          key: custom-compiled-v2-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.version.outputs.toolchain }}-${{ env.CARGO_PROFILE_RELEASE_DEBUG }}-${{ env.CARGO_PROFILE_RELEASE_STRIP }}-${{ hashFiles('codex-rs/.cargo/config.toml') }}-${{ hashFiles('codex-rs/Cargo.lock') }}-${{ needs.prepare.outputs.package_sha }}
           restore-keys: |
             custom-compiled-v2-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.version.outputs.toolchain }}-${{ env.CARGO_PROFILE_RELEASE_DEBUG }}-${{ env.CARGO_PROFILE_RELEASE_STRIP }}-${{ hashFiles('codex-rs/.cargo/config.toml') }}-${{ hashFiles('codex-rs/Cargo.lock') }}-
             custom-compiled-v2-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.version.outputs.toolchain }}-${{ env.CARGO_PROFILE_RELEASE_DEBUG }}-${{ env.CARGO_PROFILE_RELEASE_STRIP }}-${{ hashFiles('codex-rs/.cargo/config.toml') }}-
@@ -373,13 +345,14 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build]
+    if: needs.prepare.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.prepare.outputs.release_sha }}
+          ref: ${{ needs.prepare.outputs.package_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -407,28 +380,3 @@ jobs:
               --notes "Custom CLI packages for macOS arm64 and Windows x64. Extract the complete archive and run the executable under bin/. Developer ID signing and notarization are not included." \
               ./*.tar.gz ./*.zip install.sh install.ps1 SHA256SUMS
           fi
-
-  requeue:
-    name: Requeue unavailable runners
-    needs: [prepare, build, publish]
-    if: >-
-      always() && github.repository == 'SeventyfourSam/codex' &&
-      github.ref == 'refs/heads/custom' && github.event_name != 'push' &&
-      (inputs.retry_run_id != '' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      checks: read
-      contents: read
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: custom
-          persist-credentials: false
-      - name: Resume only jobs that could not acquire a hosted runner
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RETRY_RUN_ID: ${{ inputs.retry_run_id }}
-          RETRY_ATTEMPT: ${{ inputs.retry_attempt }}
-        run: python3 .github/scripts/requeue_custom_release.py
